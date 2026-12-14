@@ -17,7 +17,7 @@ Es un autoclicker **limitado**, hecho para cumplir las reglas del servidor. No t
 - **Aleatoriedad fija** de ±0.5 CPS por clic.
 - **Solo funciona con Minecraft enfocado** (ventana del juego o proceso Java).
 - **No clica en menús**: inventario, cofres, aldeanos, chat… se bloquea automáticamente.
-- **Break blocks** (activado por defecto): puedes romper bloques manteniendo el clic sin apagar el clicker. Sigue pegando a los mismos CPS.
+- **Break blocks** (activado por defecto): con la cámara quieta mantiene el clic pulsado y rompe el bloque, sin apagar el clicker. Al mover la cámara (pelea) clica normal y suelta el botón entre clics, así 1.8.9 no cancela los hits después de un clic al aire.
 - **Click on inventory no está permitido**: en AstralMC el autoclick en inventarios (refill de pociones) es baneable. Solo PvP.
 - **Whitelisted hotbar slots**: eliges en qué slots de la hotbar (1–9) funciona. El slot se sigue con las teclas 1–9 y la rueda del ratón.
 - **Enabled** + **Bind**: se activa con la casilla o con una **tecla que tú eliges**.
@@ -52,7 +52,7 @@ Lo que **no** tiene: reach, aim, macros, inyección en el juego, conexión a int
 
 Los programas de la Release los compila **GitHub Actions** directamente desde este repositorio (ver [`.github/workflows/build.yml`](.github/workflows/build.yml)). El archivo `SHA256SUMS.txt` de cada Release tiene los SHA-256.
 
-La compilación de Linux también se prueba sola: abre la ventana en una pantalla virtual y comprueba, contra una ventana que imita a Minecraft, que clica con el botón mantenido, que nunca pasa de 16 CPS, que se para con un menú abierto y que "Break blocks" deja el botón pulsado para romper bloques.
+La compilación de Linux también se prueba sola: abre la ventana en una pantalla virtual y comprueba, contra una ventana que imita a Minecraft, que clica con el botón mantenido, que nunca pasa de 16 CPS, que se para con un menú abierto que "Break blocks" deja el botón pulsado con la cámara quieta, y que en pelea casi no hay golpes cancelados por el bloqueo de 1.8.9 tras un clic al aire.
 
 | Carpeta | Contenido |
 |---|---|
