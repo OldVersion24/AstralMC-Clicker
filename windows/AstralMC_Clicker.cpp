@@ -71,6 +71,14 @@ std::atomic<int>  g_slot{ 0 };
 std::atomic<int>  g_slotMask{ 0x1FF };     // por defecto los 9 slots activos
 std::atomic<bool> g_breakBlocks{ true };   // "Break blocks": se puede romper bloques sin apagar el clicker
 std::atomic<int>  g_wheelAccum{ 0 };       // delta de rueda pendiente (eventos fisicos)
+std::atomic<int>  g_motionAccum{ 0 };      // movimiento fisico del raton pendiente (para Break blocks)
+
+// "Break blocks": con la camara quieta (rompiendo un bloque) el boton se mantiene pulsado
+// y no se autoclica; al mover la camara (pelea) se clica normal soltando el boton entre clics.
+// Asi no se activa el bloqueo de golpes de 1.8.9 tras un clic al aire, que solo se borra
+// cuando el boton esta suelto.
+constexpr int kMoveWindowMs = 150;   // ventana para medir si la camara se mueve
+constexpr int kMoveThreshold = 25;   // cuentas del raton en esa ventana para considerar que se mueve
 
 HWND g_hwnd = nullptr, g_sldCps = nullptr;
 HHOOK g_mouseHook = nullptr;
@@ -333,19 +341,11 @@ void ClickOnce(int holdMs, PreciseTimer& timer) {
     SendInput(1, &input[1], sizeof(INPUT));
 }
 
-// Modo "Break blocks": en vez de pulsar y soltar, suelta y vuelve a pulsar casi a la vez.
-// Asi el boton queda pulsado entre clics: Minecraft sigue rompiendo el bloque que miras
-// y cada nueva pulsacion cuenta como un clic para pegar.
 void SendLeft(DWORD flag) {
     INPUT in{};
     in.type = INPUT_MOUSE;
     in.mi.dwFlags = flag;
     SendInput(1, &in, sizeof(INPUT));
-}
-void ClickBreak(PreciseTimer& timer) {
-    SendLeft(MOUSEEVENTF_LEFTUP);
-    timer.SleepUntil(Clock::now() + std::chrono::milliseconds(1));
-    SendLeft(MOUSEEVENTF_LEFTDOWN);
 }
 
 void Redraw() { if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE); }
@@ -439,8 +439,21 @@ void Worker() {
     PreciseTimer timer;
     bool prevDown = false;
     bool wasActive = false;
-    bool ourDown = false;   // la ultima pulsacion enviada fue nuestra (modo Break blocks)
+    bool ourDown = false;   // hemos vuelto a pulsar el boton nosotros (hay que soltarlo al soltar el raton)
+    bool mcUp = false;      // Minecraft ve el boton suelto aunque lo mantienes (tras un autoclic)
     auto next = clock::now();
+
+    // Movimiento de la camara en los ultimos kMoveWindowMs
+    std::deque<std::pair<clock::time_point, int>> motion;
+    int motionSum = 0;
+    auto cameraMoving = [&](clock::time_point t) {
+        if (const int m = g_motionAccum.exchange(0)) { motion.emplace_back(t, m); motionSum += m; }
+        while (!motion.empty() && t - motion.front().first > std::chrono::milliseconds(kMoveWindowMs)) {
+            motionSum -= motion.front().second;
+            motion.pop_front();
+        }
+        return motionSum >= kMoveThreshold;
+    };
 
     // Historial de clics (fisicos + automaticos) del ultimo segundo
     std::deque<clock::time_point> history;
@@ -477,6 +490,7 @@ void Worker() {
 
         const bool held = g_lmbHeld.load();   // leer ANTES que pressEval
         if (g_pressEval.exchange(false)) {
+            mcUp = false;   // pulsacion real: Minecraft vuelve a ver el boton pulsado
             g_pressInMenu.store(GuiOpen());
             history.push_back(clock::now());   // el clic fisico tambien cuenta para el limite
         }
@@ -491,6 +505,20 @@ void Worker() {
             // Si soltaste el raton justo despues de nuestra pulsacion, se suelta tambien
             // para que el boton no se quede pulsado.
             if (ourDown && !held) { SendLeft(MOUSEEVENTF_LEFTUP); ourDown = false; }
+            wasActive = false;
+            timer.SleepUntil(clock::now() + std::chrono::milliseconds(2), false);
+            continue;
+        }
+
+        // Break blocks con la camara quieta: mantener el boton pulsado para romper el bloque.
+        if (g_breakBlocks.load() && !cameraMoving(clock::now())) {
+            // Esta pulsacion tambien cuenta para el limite de 16 por segundo.
+            if (mcUp && history.size() < kMaxClicksPerSecond) {
+                SendLeft(MOUSEEVENTF_LEFTDOWN);
+                history.push_back(clock::now());
+                mcUp = false;
+                ourDown = true;
+            }
             wasActive = false;
             timer.SleepUntil(clock::now() + std::chrono::milliseconds(2), false);
             continue;
@@ -526,14 +554,11 @@ void Worker() {
         const auto clickStart = clock::now();
         std::uniform_int_distribution<int> hold(8, 16);
         int holdMs = std::min(hold(rng), std::max(1, static_cast<int>(delay * 0.35)));
-        if (g_breakBlocks.load()) {
-            ClickBreak(timer);
-            ourDown = true;
-            if (!g_lmbHeld.load()) { SendLeft(MOUSEEVENTF_LEFTUP); ourDown = false; }
-        } else {
-            ClickOnce(holdMs, timer);
-            ourDown = false;
-        }
+        // Clic normal: pulsa y suelta. Entre clics el boton queda suelto, asi Minecraft
+        // borra el bloqueo de golpes que pone 1.8.9 tras un clic al aire.
+        ClickOnce(holdMs, timer);
+        ourDown = false;
+        mcUp = true;
         history.push_back(clickStart);
 
         next = clickStart + interval;
@@ -690,7 +715,20 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
             reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_CPS)), hi, nullptr);
         SetWindowLongPtrW(g_sldCps, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&g_cpsData));
         RefreshSliders();
+        // Movimiento del raton (solo cuanto se mueve, para Break blocks), tambien en segundo plano.
+        RAWINPUTDEVICE rid{ 0x01, 0x02, RIDEV_INPUTSINK, h };
+        RegisterRawInputDevices(&rid, 1, sizeof(rid));
         return 0;
+    }
+    case WM_INPUT: {
+        RAWINPUT ri{};
+        UINT size = sizeof(ri);
+        if (GetRawInputData(reinterpret_cast<HRAWINPUT>(l), RID_INPUT, &ri, &size, sizeof(RAWINPUTHEADER)) != static_cast<UINT>(-1) &&
+            ri.header.dwType == RIM_TYPEMOUSE && ri.header.hDevice != nullptr &&   // hDevice nulo = movimiento simulado
+            !(ri.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) {
+            g_motionAccum.fetch_add(std::abs(ri.data.mouse.lLastX) + std::abs(ri.data.mouse.lLastY));
+        }
+        return DefWindowProcW(h, msg, w, l);
     }
     case WM_ERASEBKGND:
         return 1;

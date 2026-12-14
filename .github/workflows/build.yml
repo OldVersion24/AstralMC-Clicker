@@ -65,12 +65,18 @@ jobs:
           Xvfb :98 -screen 0 1280x720x24 &
           sleep 2
           export DISPLAY=:98
-          for MODE in break normal; do
+          # normal: Break blocks apagado | break-moving: Break blocks con la camara en movimiento (pelea)
+          # break-still: Break blocks con la camara quieta (romper bloques)
+          for MODE in normal break-moving break-still; do
             echo "=== Modo $MODE ==="
-            if [ "$MODE" = normal ]; then ASTRAL_TEST_BREAK=0 ./clicker-test & else ./clicker-test & fi
+            case $MODE in
+              normal)       ASTRAL_TEST_BREAK=0 ./clicker-test & EXPECT=click ;;
+              break-moving) ASTRAL_TEST_MOVING=1 ./clicker-test & EXPECT=click ;;
+              break-still)  ASTRAL_TEST_MOVING=0 ./clicker-test & EXPECT=mine ;;
+            esac
             CLK=$!
             sleep 2
-            ./fake_minecraft $MODE
+            ./fake_minecraft $EXPECT
             kill $CLK
             sleep 1
           done
