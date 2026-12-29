@@ -7,7 +7,7 @@
 //    (0.5 s), y el bloqueo se borra en cada tick en que el boton esta suelto
 // Uso: fake_minecraft click | mine
 //   click: se espera que autoclique (pelea)
-//   mine:  se espera que NO autoclique y deje el boton pulsado (romper bloques)
+//   mine:  se espera que autoclique y ademas deje el boton pulsado (romper bloques)
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
@@ -124,7 +124,7 @@ int main(int argc, char** argv) {
 
     const int attacks = landed + missed + cancelled;
     const double cancelPct = attacks ? 100.0 * cancelled / attacks : 0;
-    printf("modo esperado: %s\n", mineMode ? "romper bloques (no autoclicar)" : "pelea (autoclicar)");
+    printf("modo esperado: %s\n", mineMode ? "romper bloques (autoclicar con el boton pulsado)" : "pelea (autoclicar)");
     printf("golpes: %d dados, %d al aire, %d cancelados por el bloqueo de 1.8.9 (%.0f%%)\n", landed, missed, cancelled, cancelPct);
     printf("clics jugando (1-5 s): %d  -> %.1f CPS\n", phaseClicks[1], phaseClicks[1] / 4.0);
     printf("boton pulsado jugando: %.0f%% del tiempo\n", downPct);
@@ -136,7 +136,7 @@ int main(int argc, char** argv) {
     if (maxPerSecond > 16) { printf("FALLO: mas de 16 clics en un segundo\n"); ok = 0; }
     if (menuLate > 0)      { printf("FALLO: clica con el menu abierto\n"); ok = 0; }
     if (mineMode) {
-        if (phaseClicks[1] + phaseClicks[3] > 0) { printf("FALLO: autoclica con la camara quieta\n"); ok = 0; }
+        if (phaseClicks[1] < 4 * 12 || phaseClicks[3] < 2 * 12) { printf("FALLO: deja de clicar con la camara quieta\n"); ok = 0; }
         if (downPct < 95) { printf("FALLO: no deja el boton pulsado para romper el bloque\n"); ok = 0; }
     } else {
         if (phaseClicks[1] < 4 * 12) { printf("FALLO: muy pocos clics jugando\n"); ok = 0; }

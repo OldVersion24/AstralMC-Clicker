@@ -17,7 +17,7 @@ Es un autoclicker **limitado**, hecho para cumplir las reglas del servidor. No t
 - **Aleatoriedad fija** de ±0.5 CPS por clic.
 - **Solo funciona con Minecraft enfocado** (ventana del juego o proceso Java).
 - **No clica en menús**: inventario, cofres, aldeanos, chat… se bloquea automáticamente.
-- **Break blocks** (activado por defecto): con la cámara quieta mantiene el clic pulsado y rompe el bloque, sin apagar el clicker. Al mover la cámara (pelea) clica normal y suelta el botón entre clics, así 1.8.9 no cancela los hits después de un clic al aire.
+- **Break blocks** (opcional, apagado por defecto): con la cámara quieta deja el botón pulsado entre clics para romper el bloque, sin apagar el clicker. Para PvP es mejor apagado: en 1.8.9, con el botón pulsado, un clic al aire bloquea los golpes hasta medio segundo.
 - **Click on inventory no está permitido**: en AstralMC el autoclick en inventarios (refill de pociones) es baneable. Solo PvP.
 - **Whitelisted hotbar slots**: eliges en qué slots de la hotbar (1–9) funciona. El slot se sigue con las teclas 1–9 y la rueda del ratón.
 - **Enabled** + **Bind**: se activa con la casilla o con una **tecla que tú eliges**.

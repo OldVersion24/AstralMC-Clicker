@@ -44,7 +44,7 @@ jobs:
           sleep 3
           kill -0 $APP
           import -window root screenshot-1-inicio.png
-          # Clic en "Enabled", en "Break blocks" (lo apaga) y en el slot 5
+          # Clic en "Enabled", en "Break blocks" (lo enciende) y en el slot 5
           xdotool mousemove 40 120 click 1
           xdotool mousemove 40 208 click 1
           xdotool mousemove 236 294 click 1
@@ -71,8 +71,8 @@ jobs:
             echo "=== Modo $MODE ==="
             case $MODE in
               normal)       ASTRAL_TEST_BREAK=0 ./clicker-test & EXPECT=click ;;
-              break-moving) ASTRAL_TEST_MOVING=1 ./clicker-test & EXPECT=click ;;
-              break-still)  ASTRAL_TEST_MOVING=0 ./clicker-test & EXPECT=mine ;;
+              break-moving) ASTRAL_TEST_BREAK=1 ASTRAL_TEST_MOVING=1 ./clicker-test & EXPECT=click ;;
+              break-still)  ASTRAL_TEST_BREAK=1 ASTRAL_TEST_MOVING=0 ./clicker-test & EXPECT=mine ;;
             esac
             CLK=$!
             sleep 2

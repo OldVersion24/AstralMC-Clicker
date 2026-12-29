@@ -56,14 +56,14 @@ std::atomic<int>  g_cpsX10{ 155 };          // 1.0 - 16.0 CPS (defecto 15.5)
 std::atomic<int>  g_keycode{ 0 };           // tecla de activacion (keycode X11), 0 = ninguna
 std::atomic<int>  g_slot{ 0 };              // slot actual de la hotbar (0-8)
 std::atomic<int>  g_slotMask{ 0x1FF };      // slots permitidos (bit i = slot i+1)
-std::atomic<bool> g_breakBlocks{ true };    // "Break blocks": se puede romper bloques sin apagar el clicker
+std::atomic<bool> g_breakBlocks{ false };   // "Break blocks": opcional, apagado por defecto
 std::atomic<int>  g_wheelAccum{ 0 };        // giro de rueda pendiente (+120 arriba, -120 abajo)
 std::atomic<int>  g_motionAccum{ 0 };       // movimiento fisico del raton pendiente (para Break blocks)
 
-// "Break blocks": con la camara quieta (rompiendo un bloque) el boton se mantiene pulsado
-// y no se autoclica; al mover la camara (pelea) se clica normal soltando el boton entre clics.
-// Asi no se activa el bloqueo de golpes de 1.8.9 tras un clic al aire, que solo se borra
-// cuando el boton esta suelto.
+// "Break blocks": con la camara quieta el boton queda pulsado entre clics para poder romper
+// el bloque; al mover la camara (pelea) se clica normal. En los dos casos se sigue clicando.
+// Clicar normal deja el boton suelto entre clics, y eso borra el bloqueo de golpes que pone
+// 1.8.9 tras un clic al aire.
 constexpr int kMoveWindowMs = 150;   // ventana para medir si la camara se mueve
 constexpr int kMoveThreshold = 25;   // cuentas del raton en esa ventana para considerar que se mueve
 std::atomic<int>  g_pendingDigit{ 0 };      // tecla 1-9 pulsada pendiente (0 = ninguna)
@@ -190,7 +190,8 @@ std::atomic<bool> g_mcFocused{ false };
 std::atomic<unsigned long> g_mcWindow{ 0 };   // ventana de Minecraft enfocada
 
 bool GuiOpen() {
-    if (g_cursorSignalValid.load() && g_cursorVisible.load()) return true;   // instantaneo
+    // El cursor visible/oculto no depende de los FPS ni de lo rapido que gires la camara.
+    if (g_cursorSignalValid.load()) return g_cursorVisible.load();
     return NowMs() - g_lastInGameMs.load() > GUI_GRACE_MS;                   // respaldo
 }
 
@@ -400,19 +401,12 @@ void SendLeft(Display* d, bool down) {
     XFlush(d);
 }
 
-void ClickOnce(Display* d, int holdMs) {
-    SendLeft(d, true);
-    SleepUntil(Clock::now() + std::chrono::milliseconds(holdMs));
-    SendLeft(d, false);
-}
-
 void Worker() {
     Display* d = XOpenDisplay(nullptr);
     if (!d) return;
     std::mt19937 rng{ std::random_device{}() };
     bool wasActive = false;
-    bool ourDown = false;   // hemos vuelto a pulsar el boton nosotros (hay que soltarlo al soltar el raton)
-    bool mcUp = false;      // Minecraft ve el boton suelto aunque lo mantienes (tras un autoclic)
+    bool ourDown = false;   // lo dejamos pulsado nosotros (hay que soltarlo al soltar el raton)
     auto next = Clock::now();
     std::deque<std::pair<Clock::time_point, int>> motion;   // movimiento de la camara reciente
     int motionSum = 0;
@@ -433,7 +427,6 @@ void Worker() {
     while (g_running.load()) {
         const bool held = LmbHeld();
         if (g_pressEval.exchange(false)) {
-            mcUp = false;   // pulsacion real: Minecraft vuelve a ver el boton pulsado
             g_pressInMenu.store(GuiOpen());
             history.push_back(Clock::now());   // el clic fisico tambien cuenta para el limite
         }
@@ -445,20 +438,6 @@ void Worker() {
             // Si soltaste el raton justo despues de nuestra pulsacion, se suelta tambien
             // para que el boton no se quede pulsado.
             if (ourDown && !held) { SendLeft(d, false); ourDown = false; }
-            wasActive = false;
-            SleepUntil(Clock::now() + std::chrono::milliseconds(2));
-            continue;
-        }
-
-        // Break blocks con la camara quieta: mantener el boton pulsado para romper el bloque.
-        if (g_breakBlocks.load() && !cameraMoving(Clock::now())) {
-            // Esta pulsacion tambien cuenta para el limite de 16 por segundo.
-            if (mcUp && history.size() < kMaxClicksPerSecond) {
-                SendLeft(d, true);
-                history.push_back(Clock::now());
-                mcUp = false;
-                ourDown = true;
-            }
             wasActive = false;
             SleepUntil(Clock::now() + std::chrono::milliseconds(2));
             continue;
@@ -483,13 +462,18 @@ void Worker() {
         if (!LmbHeld() || !g_enabled.load() || GuiOpen() || !SlotAllowed()) continue;
 
         const auto clickStart = Clock::now();
-        std::uniform_int_distribution<int> hold(8, 16);
-        const int holdMs = std::min(hold(rng), std::max(1, static_cast<int>(delay * 0.35)));
-        // Clic normal: pulsa y suelta. Entre clics el boton queda suelto, asi Minecraft
-        // borra el bloqueo de golpes que pone 1.8.9 tras un clic al aire.
-        ClickOnce(d, holdMs);
-        ourDown = false;
-        mcUp = true;
+        if (g_breakBlocks.load() && !cameraMoving(clickStart)) {
+            // Rompiendo un bloque: suelta y vuelve a pulsar. Cuenta como clic y el boton queda pulsado.
+            SendLeft(d, false);
+            SendLeft(d, true);
+            ourDown = true;
+        } else {
+            // Clic normal: pulsa y suelta en el acto. El boton nunca queda pulsado cuando
+            // Minecraft lo mira, asi que un clic al aire no bloquea los golpes siguientes.
+            SendLeft(d, true);
+            SendLeft(d, false);
+            ourDown = false;
+        }
         history.push_back(clickStart);
 
         next = clickStart + interval;
@@ -755,7 +739,7 @@ int main() {
     if (kTestHold) {
         g_enabled.store(true);
         const char* b = std::getenv("ASTRAL_TEST_BREAK");
-        if (b && b[0] == '0') g_breakBlocks.store(false);
+        g_breakBlocks.store(b && b[0] == '1');
     }
     std::thread monitor, input, worker;
     if (g_fatal.empty()) {

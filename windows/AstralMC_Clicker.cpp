@@ -69,14 +69,14 @@ std::atomic<int>  g_key{ 0 };
 // Hotbar: slot seleccionado (0-8) y mascara de slots permitidos (bit i = slot i+1).
 std::atomic<int>  g_slot{ 0 };
 std::atomic<int>  g_slotMask{ 0x1FF };     // por defecto los 9 slots activos
-std::atomic<bool> g_breakBlocks{ true };   // "Break blocks": se puede romper bloques sin apagar el clicker
+std::atomic<bool> g_breakBlocks{ false };  // "Break blocks": opcional, apagado por defecto
 std::atomic<int>  g_wheelAccum{ 0 };       // delta de rueda pendiente (eventos fisicos)
 std::atomic<int>  g_motionAccum{ 0 };      // movimiento fisico del raton pendiente (para Break blocks)
 
-// "Break blocks": con la camara quieta (rompiendo un bloque) el boton se mantiene pulsado
-// y no se autoclica; al mover la camara (pelea) se clica normal soltando el boton entre clics.
-// Asi no se activa el bloqueo de golpes de 1.8.9 tras un clic al aire, que solo se borra
-// cuando el boton esta suelto.
+// "Break blocks": con la camara quieta el boton queda pulsado entre clics para poder romper
+// el bloque; al mover la camara (pelea) se clica normal. En los dos casos se sigue clicando.
+// Clicar normal deja el boton suelto entre clics, y eso borra el bloqueo de golpes que pone
+// 1.8.9 tras un clic al aire.
 constexpr int kMoveWindowMs = 150;   // ventana para medir si la camara se mueve
 constexpr int kMoveThreshold = 25;   // cuentas del raton en esa ventana para considerar que se mueve
 
@@ -155,16 +155,21 @@ LRESULT CALLBACK MouseProc(int n, WPARAM w, LPARAM l) {
     return CallNextHookEx(g_mouseHook, n, w, l);
 }
 
-// Reconoce Minecraft por el titulo o por el proceso javaw.exe.
-bool MinecraftFocused() {
+// Ventana de juego de Minecraft: LWJGL 2 (1.8.9) o GLFW (versiones nuevas).
+// No se usa el titulo: un navegador o un chat con "Minecraft" en el titulo no cuenta.
+bool IsGameClass(HWND w) {
+    wchar_t cls[64]{};
+    GetClassNameW(w, cls, static_cast<int>(std::size(cls)));
+    return wcscmp(cls, L"LWJGL") == 0 || wcsncmp(cls, L"GLFW", 4) == 0;
+}
+
+// Reconoce Minecraft por la clase de la ventana o por el proceso java. En target devuelve la
+// ventana que recibe los clics (nullptr si no se encuentra la ventana de juego).
+bool MinecraftFocused(HWND* target = nullptr) {
+    if (target) *target = nullptr;
     HWND fg = GetForegroundWindow();
     if (!fg) return false;
-
-    // Ventana de juego de Minecraft: LWJGL 2 (1.8.9) o GLFW (versiones nuevas).
-    // No se usa el titulo: un navegador o un chat con "Minecraft" en el titulo no cuenta.
-    wchar_t cls[64]{};
-    GetClassNameW(fg, cls, static_cast<int>(std::size(cls)));
-    if (wcscmp(cls, L"LWJGL") == 0 || wcsncmp(cls, L"GLFW", 4) == 0) return true;
+    if (IsGameClass(fg)) { if (target) *target = fg; return true; }
 
     DWORD pid = 0;
     GetWindowThreadProcessId(fg, &pid);
@@ -181,6 +186,14 @@ bool MinecraftFocused() {
         isJava = (_wcsicmp(base, L"javaw.exe") == 0 || _wcsicmp(base, L"java.exe") == 0);
     }
     CloseHandle(process);
+    // Algunos clientes meten la ventana de juego dentro de otra.
+    if (isJava && target) {
+        EnumChildWindows(fg, [](HWND c, LPARAM out) -> BOOL {
+            if (!IsGameClass(c)) return TRUE;
+            *reinterpret_cast<HWND*>(out) = c;
+            return FALSE;
+        }, reinterpret_cast<LPARAM>(target));
+    }
     return isJava;
 }
 
@@ -223,33 +236,74 @@ private:
     HANDLE h_ = nullptr;
 };
 
-// Aproxima si una GUI esta abierta comprobando el modo de raton de Minecraft.
-// Con el raton capturado, Minecraft recoloca el cursor en el centro de la ventana
-// en cada frame. Solo se considera GUI abierta si el cursor lleva mas de
-// GUI_GRACE_MS sin pasar por el centro.
+// Deteccion de menus por el cursor: jugando, Minecraft usa un cursor transparente (LWJGL 2)
+// o ninguno (GLFW); con un menu abierto el cursor se ve. No depende de los FPS ni de lo rapido
+// que gires la camara.
+// Solo si el cursor no aclara nada se usa el respaldo: jugando, Minecraft recoloca el cursor en
+// el centro, y se considera menu si lleva mas de GUI_GRACE_MS sin pasar por ahi.
 constexpr long long GUI_GRACE_MS = 60;
 std::atomic<long long> g_lastInGameMs{ 0 };
+enum CursorState { CURSOR_UNKNOWN, CURSOR_GAME, CURSOR_MENU };
+std::atomic<int> g_cursorState{ CURSOR_UNKNOWN };
 
-// Senal rapida para 1.8.9 (LWJGL 2): jugando, Minecraft pone un cursor transparente
-// propio; con una GUI abierta vuelve a un cursor estandar de Windows.
-std::atomic<bool> g_cursorStd{ false };
-std::atomic<bool> g_cursorSignalValid{ false };
+// Dibuja el cursor sobre negro y sobre blanco: si no cambia ningun pixel, es transparente.
+CursorState InspectCursor(HCURSOR c) {
+    constexpr int N = 32;
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = N;
+    bi.bmiHeader.biHeight = -N;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bmp = dc ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    CursorState result = CURSOR_UNKNOWN;
+    if (bmp && bits) {
+        HGDIOBJ old = SelectObject(dc, bmp);
+        auto* px = static_cast<DWORD*>(bits);
+        result = CURSOR_GAME;
+        for (DWORD bg : { 0x000000u, 0xFFFFFFu }) {
+            for (int i = 0; i < N * N; ++i) px[i] = bg;
+            if (!DrawIconEx(dc, 0, 0, c, N, N, 0, nullptr, DI_NORMAL)) { result = CURSOR_UNKNOWN; break; }
+            GdiFlush();
+            for (int i = 0; i < N * N; ++i)
+                if ((px[i] & 0xFFFFFF) != bg) { result = CURSOR_MENU; break; }
+            if (result == CURSOR_MENU) break;
+        }
+        SelectObject(dc, old);
+    }
+    if (bmp) DeleteObject(bmp);
+    if (dc) DeleteDC(dc);
+    return result;
+}
 
-bool IsStandardCursor(HCURSOR c) {
-    if (!c) return true;   // sin cursor propio: no es el transparente de juego
-    static const HCURSOR std_[] = {
-        LoadCursorW(nullptr, IDC_ARROW),  LoadCursorW(nullptr, IDC_IBEAM),
-        LoadCursorW(nullptr, IDC_HAND),   LoadCursorW(nullptr, IDC_WAIT),
-        LoadCursorW(nullptr, IDC_APPSTARTING), LoadCursorW(nullptr, IDC_CROSS),
-        LoadCursorW(nullptr, IDC_NO),     LoadCursorW(nullptr, IDC_SIZEALL),
-    };
-    for (HCURSOR h : std_) if (h && c == h) return true;
-    return false;
+// Solo la llama GuiMonitor.
+CursorState ReadCursorState() {
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(ci);
+    if (!GetCursorInfo(&ci)) return CURSOR_UNKNOWN;
+    if (!ci.hCursor) {
+        // GLFW quita el cursor al jugar.
+        wchar_t cls[64]{};
+        GetClassNameW(GetForegroundWindow(), cls, static_cast<int>(std::size(cls)));
+        return wcsncmp(cls, L"GLFW", 4) == 0 ? CURSOR_GAME : CURSOR_UNKNOWN;
+    }
+    static HCURSOR last = nullptr;
+    static CursorState lastState = CURSOR_UNKNOWN;
+    static long long lastMs = 0;
+    if (ci.hCursor != last || NowMs() - lastMs > 250) {   // no se redibuja en cada vuelta
+        last = ci.hCursor;
+        lastState = InspectCursor(last);
+        lastMs = NowMs();
+    }
+    return lastState;
 }
 
 bool GuiOpen() {
-    if (g_cursorSignalValid.load() && g_cursorStd.load()) return true;   // instantaneo
-    return NowMs() - g_lastInGameMs.load() > GUI_GRACE_MS;               // respaldo
+    const int state = g_cursorState.load();
+    if (state != CURSOR_UNKNOWN) return state == CURSOR_MENU;
+    return NowMs() - g_lastInGameMs.load() > GUI_GRACE_MS;   // respaldo
 }
 
 void GuiMonitor() {
@@ -285,14 +339,7 @@ void GuiMonitor() {
                 }
             }
         }
-        bool stdCursor = false;
-        if (focused) {
-            CURSORINFO ci{};
-            ci.cbSize = sizeof(ci);
-            if (GetCursorInfo(&ci)) stdCursor = IsStandardCursor(ci.hCursor);
-            if (centered && !stdCursor) g_cursorSignalValid.store(true);
-        }
-        g_cursorStd.store(stdCursor);
+        g_cursorState.store(focused ? ReadCursorState() : CURSOR_UNKNOWN);
 
         // Sin Minecraft enfocado no hay GUI que bloquear.
         if (!focused || centered) g_lastInGameMs.store(NowMs());
@@ -330,23 +377,31 @@ bool SlotAllowed() {
     return (g_slotMask.load() >> g_slot.load()) & 1;
 }
 
-void ClickOnce(int holdMs, PreciseTimer& timer) {
-    INPUT input[2]{};
-    input[0].type = INPUT_MOUSE;
-    input[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-    input[1].type = INPUT_MOUSE;
-    input[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
-    SendInput(1, &input[0], sizeof(INPUT));
-    timer.SleepUntil(Clock::now() + std::chrono::milliseconds(holdMs), false);
-    SendInput(1, &input[1], sizeof(INPUT));
-}
-
-void SendLeft(DWORD flag) {
+// Los clics se envian directamente a la ventana de Minecraft, como hacen otros clickers.
+// Con SendInput pasaban por el estado global del raton, que tu dedo tambien esta usando al
+// mantener el boton. Si no se encuentra la ventana de juego, se usa SendInput.
+void SendLeft(HWND game, bool down) {
+    if (game) {
+        RECT r{};
+        GetClientRect(game, &r);
+        PostMessageW(game, down ? WM_LBUTTONDOWN : WM_LBUTTONUP, down ? MK_LBUTTON : 0,
+                     MAKELPARAM(r.right / 2, r.bottom / 2));
+        return;
+    }
     INPUT in{};
     in.type = INPUT_MOUSE;
-    in.mi.dwFlags = flag;
+    in.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
     SendInput(1, &in, sizeof(INPUT));
 }
+
+// Solo para pruebas (se compila aparte con -DASTRAL_TEST): simula el clic izquierdo mantenido.
+// El programa publicado no lleva esto.
+#ifdef ASTRAL_TEST
+constexpr bool kTestHold = true;
+#else
+constexpr bool kTestHold = false;
+#endif
+bool LmbHeld() { return kTestHold || g_lmbHeld.load(); }
 
 void Redraw() { if (g_hwnd) InvalidateRect(g_hwnd, nullptr, FALSE); }
 
@@ -437,10 +492,15 @@ void Worker() {
     std::mt19937 rng{ std::random_device{}() };
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     PreciseTimer timer;
+    if (kTestHold) {
+        g_enabled.store(true);
+        g_breakBlocks.store(GetEnvironmentVariableW(L"ASTRAL_TEST_BREAK", nullptr, 0) != 0);
+    }
     bool prevDown = false;
     bool wasActive = false;
-    bool ourDown = false;   // hemos vuelto a pulsar el boton nosotros (hay que soltarlo al soltar el raton)
-    bool mcUp = false;      // Minecraft ve el boton suelto aunque lo mantienes (tras un autoclic)
+    HWND game = nullptr;    // ventana que recibe los clics
+    HWND downIn = nullptr;  // ventana donde dejamos el boton pulsado
+    bool ourDown = false;   // lo dejamos pulsado nosotros (hay que soltarlo al soltar el raton)
     auto next = clock::now();
 
     // Movimiento de la camara en los ultimos kMoveWindowMs
@@ -452,6 +512,7 @@ void Worker() {
             motionSum -= motion.front().second;
             motion.pop_front();
         }
+        if (kTestHold) return GetEnvironmentVariableW(L"ASTRAL_TEST_STILL", nullptr, 0) == 0;
         return motionSum >= kMoveThreshold;
     };
 
@@ -488,9 +549,8 @@ void Worker() {
         }
         prevDown = down;
 
-        const bool held = g_lmbHeld.load();   // leer ANTES que pressEval
+        const bool held = LmbHeld();   // leer ANTES que pressEval
         if (g_pressEval.exchange(false)) {
-            mcUp = false;   // pulsacion real: Minecraft vuelve a ver el boton pulsado
             g_pressInMenu.store(GuiOpen());
             history.push_back(clock::now());   // el clic fisico tambien cuenta para el limite
         }
@@ -500,25 +560,11 @@ void Worker() {
         // y solo con un slot de la hotbar permitido.
         const bool menuBlocked = g_pressInMenu.load() || GuiOpen();
         const bool canClick = g_enabled.load() && held && SlotAllowed() &&
-                              MinecraftFocused() && !menuBlocked;
+                              MinecraftFocused(&game) && !menuBlocked;
         if (!canClick) {
             // Si soltaste el raton justo despues de nuestra pulsacion, se suelta tambien
             // para que el boton no se quede pulsado.
-            if (ourDown && !held) { SendLeft(MOUSEEVENTF_LEFTUP); ourDown = false; }
-            wasActive = false;
-            timer.SleepUntil(clock::now() + std::chrono::milliseconds(2), false);
-            continue;
-        }
-
-        // Break blocks con la camara quieta: mantener el boton pulsado para romper el bloque.
-        if (g_breakBlocks.load() && !cameraMoving(clock::now())) {
-            // Esta pulsacion tambien cuenta para el limite de 16 por segundo.
-            if (mcUp && history.size() < kMaxClicksPerSecond) {
-                SendLeft(MOUSEEVENTF_LEFTDOWN);
-                history.push_back(clock::now());
-                mcUp = false;
-                ourDown = true;
-            }
+            if (ourDown && !held) { SendLeft(downIn, false); ourDown = false; }
             wasActive = false;
             timer.SleepUntil(clock::now() + std::chrono::milliseconds(2), false);
             continue;
@@ -539,7 +585,7 @@ void Worker() {
         auto now = clock::now();
         if (now < next) {
             timer.SleepUntil(next);
-            if (!g_lmbHeld.load() || !g_enabled.load() || GuiOpen() || !SlotAllowed()) continue;
+            if (!LmbHeld() || !g_enabled.load() || GuiOpen() || !SlotAllowed()) continue;
         }
 
         // Limite duro: nunca mas de 16 clics (contando el fisico) en cualquier ventana de 1 s
@@ -549,16 +595,22 @@ void Worker() {
             continue;
         }
 
-        if (!g_lmbHeld.load() || !g_enabled.load() || GuiOpen() || !SlotAllowed()) continue;
+        if (!LmbHeld() || !g_enabled.load() || GuiOpen() || !SlotAllowed()) continue;
 
         const auto clickStart = clock::now();
-        std::uniform_int_distribution<int> hold(8, 16);
-        int holdMs = std::min(hold(rng), std::max(1, static_cast<int>(delay * 0.35)));
-        // Clic normal: pulsa y suelta. Entre clics el boton queda suelto, asi Minecraft
-        // borra el bloqueo de golpes que pone 1.8.9 tras un clic al aire.
-        ClickOnce(holdMs, timer);
-        ourDown = false;
-        mcUp = true;
+        if (g_breakBlocks.load() && !cameraMoving(clickStart)) {
+            // Rompiendo un bloque: suelta y vuelve a pulsar. Cuenta como clic y el boton queda pulsado.
+            SendLeft(game, false);
+            SendLeft(game, true);
+            ourDown = true;
+            downIn = game;
+        } else {
+            // Clic normal: pulsa y suelta en el acto. El boton nunca queda pulsado cuando
+            // Minecraft lo mira, asi que un clic al aire no bloquea los golpes siguientes.
+            SendLeft(game, true);
+            SendLeft(game, false);
+            ourDown = false;
+        }
         history.push_back(clickStart);
 
         next = clickStart + interval;
